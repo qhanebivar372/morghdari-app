@@ -75,6 +75,8 @@ class MainActivity : Activity() {
         if (checkSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED ||
             checkSelfPermission(Manifest.permission.RECEIVE_SMS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.SEND_SMS, Manifest.permission.RECEIVE_SMS), 1)
+        } else if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 2)  // اعلان هشدارها
         }
         show(0)
 
@@ -108,6 +110,13 @@ class MainActivity : Activity() {
             nowMs - prefs.getLong("status_ms", 0L) > 10 * 60 * 1000 && nowMs - prefs.getLong("auto_ms", 0L) > 5 * 60 * 1000) {
             prefs.edit().putLong("auto_ms", nowMs).apply()
             sendSms("STAT")
+        }
+        // اگر دستگاه ساعت ندارد (CLK:--:--)، خودکار ساعت گوشی فرستاده می‌شود (حداکثر هر ۳۰ دقیقه)
+        val stNow = prefs.getString("status", "") ?: ""
+        if (stNow.contains("CLK:--") && nowMs - prefs.getLong("clk_ms", 0L) > 30 * 60 * 1000 &&
+            Util.last10(prefs.getString("device", "") ?: "").length >= 7) {
+            prefs.edit().putLong("clk_ms", nowMs).apply()
+            syncClockToDevice()
         }
     }
 
@@ -162,6 +171,25 @@ class MainActivity : Activity() {
     private fun relayOn(m: Map<String, String>, k: String): Boolean = (m[k] ?: "").endsWith("1")
     private fun relayManual(m: Map<String, String>, k: String): Boolean = (m[k] ?: "").startsWith("M")
 
+    // نوار وضعیت آخرین دستور (در همه‌ی صفحه‌ها): نارنجی = منتظر تأیید، سبز = انجام شد، قرمز = دستگاه قبول نکرد
+    private fun addStatusBanner(col: LinearLayout) {
+        val pt = Util.pendingText(prefs)
+        val okT = Util.recent(prefs, "last_ok")
+        val badT = Util.recent(prefs, "last_bad")
+        val banner = when {
+            pt.isNotEmpty() -> Pair("⏳ ارسال شد، منتظر تأیید دستگاه: $pt", "#C9860A")
+            badT != null -> Pair("✖ دستگاه قبول نکرد: $badT", "#B3261E")
+            okT != null -> Pair("✔ انجام شد: $okT", "#1F6B4A")
+            else -> null
+        }
+        if (banner != null) {
+            val bt = label(banner.first, 15f, Color.WHITE, bold = true)
+            bt.background = roundBg(Color.parseColor(banner.second), 12)
+            bt.setPadding(dp(14), dp(10), dp(14), dp(10))
+            col.addView(bt, cardLp())
+        }
+    }
+
     private fun homePage(): View {
         val m = status()
         val col = pageColumn()
@@ -190,13 +218,19 @@ class MainActivity : Activity() {
         val t = prefs.getString("status_time", null)
         head.addView(label(if (t == null) "هنوز وضعیتی دریافت نشده؛ دکمه‌ی ↻ را بزنید" else "آخرین وضعیت ${fa(t)}", 13f, Color.parseColor("#BFE3CF")))
         col.addView(head)
+        addStatusBanner(col)
+        col.addView(inboxCard(), cardLp())
+        val clk = m["CLK"] ?: "--"
+        col.addView(label("⏱ ساعت دستگاه: " + (if (clk.startsWith("-")) "تنظیم نشده" else fa(clk)), 14f, cText), cardLp())
+        col.addView(bigBtn("همگام‌سازی ساعت دستگاه با گوشی", false) { syncClockToDevice() }, btnLp())
 
         // اطلاعات سنسورها
         val stats = LinearLayout(this)
         stats.orientation = LinearLayout.HORIZONTAL
         stats.addView(statTile("🌡", fa(m["T"] ?: "--") + "°", "دما"), tileLp())
         stats.addView(statTile("💧", fa(m["H"] ?: "--") + "٪", "رطوبت"), tileLp())
-        stats.addView(statTile("☀️", fa(m["L"] ?: "--") + "٪", "نور"), tileLp())
+        stats.addView(statTile("☀️", fa(m["L"] ?: "--") + "٪", "نور بیرون"), tileLp())
+        stats.addView(statTile("🏠", fa(m["LI"] ?: "--") + "٪", "نور داخل"), tileLp())
         val sp = LinearLayout.LayoutParams(-1, -2)
         sp.setMargins(dp(12), dp(14), dp(12), 0)
         col.addView(stats, sp)
@@ -227,6 +261,34 @@ class MainActivity : Activity() {
 
         col.addView(spacer(24))
         return scroll(col)
+    }
+
+    // پیام‌های دستگاه: همه‌ی پاسخ‌ها و هشدارها (حتی وقتی اپ بسته بوده) با زمان دریافت
+    private fun inboxCard(): View {
+        val c = card()
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.CENTER_VERTICAL
+        row.addView(label("💬 پیام‌های دستگاه", 17f, cText, bold = true), LinearLayout.LayoutParams(0, -2, 1f))
+        val clear = label("پاک کردن", 13f, cGreen, bold = true)
+        clear.setPadding(dp(8), dp(6), dp(8), dp(6))
+        clear.setOnClickListener { Util.clearInbox(prefs); show(tab) }
+        row.addView(clear)
+        c.addView(row)
+        val items = Util.inbox(prefs).take(8)
+        if (items.isEmpty()) {
+            c.addView(label("هنوز پیامی از دستگاه نرسیده است. پاسخ همه‌ی فرمان‌ها و هشدارها اینجا نشان داده می‌شود.", 13f, cMuted))
+        }
+        for ((ms, body) in items) {
+            val alert = Util.isAlert(body)
+            // وضعیت کامل (STAT) در کارت‌های بالا دیده می‌شود؛ اینجا فقط خلاصه
+            val shown = if (body.startsWith("T:")) "📊 وضعیت دریافت شد" else body
+            val t = label(fa(Util.dayTime(ms)) + "   " + shown, 14f, if (alert) Color.parseColor("#B3261E") else cText, bold = alert)
+            t.textDirection = View.TEXT_DIRECTION_LTR
+            t.setPadding(0, dp(6), 0, dp(2))
+            c.addView(t)
+        }
+        return c
     }
 
     private fun statTile(emoji: String, value: String, name: String): View {
@@ -314,7 +376,7 @@ class MainActivity : Activity() {
         c.setPadding(dp(10), dp(12), dp(10), dp(10))
         c.background = cardBg()
         c.gravity = Gravity.CENTER_HORIZONTAL
-        c.addView(label("کانال ${fa(idx.toString())}", 14f, cText, bold = true))
+        c.addView(label(if (idx == 4) "لامپ اصلی ۲۲۰" else "کانال ${fa(idx.toString())}", 14f, cText, bold = true))
         c.addView(chip(if (!m.containsKey(k)) "نامشخص" else if (on) "روشن" else "خاموش", on, Util.isPending(prefs, idx)))
         val mins = edit("دقیقه (۱ تا ۱۴۴۰، خالی = تا خاموش کردن)", InputType.TYPE_CLASS_NUMBER)
         mins.textSize = 12f
@@ -327,6 +389,7 @@ class MainActivity : Activity() {
             else if (v != null && v in 1..1440) sendSms("R${idx}ON $v")
             else toast("زمان بین ۱ تا ۱۴۴۰ دقیقه (۲۴ ساعت)")
         })
+        if (idx == 4) c.addView(smallBtn("خودکار", false) { sendSms("AUTO4") })
         return c
     }
 
@@ -335,6 +398,7 @@ class MainActivity : Activity() {
         val m = status()
         val col = pageColumn()
         col.addView(pageHeader("🚪", "درب سالن", "رله‌ی ۲ باز می‌کند و رله‌ی ۵ می‌بندد"))
+        addStatusBanner(col)
         val known = m.containsKey("R2")
         val closed = relayOn(m, "R2")
 
@@ -372,17 +436,20 @@ class MainActivity : Activity() {
         col.addView(tc, cardLp())
 
         // مدت پالس
-        val sOpen = edit("مدت برق رله‌ی باز کردن (ثانیه، مثل 3)", InputType.TYPE_CLASS_NUMBER)
-        val sClose = edit("مدت برق رله‌ی بستن (ثانیه، مثل 2)", InputType.TYPE_CLASS_NUMBER)
+        val sOpen = edit("مدت برق رله‌ی باز کردن (ثانیه، مثل 1.5 یا 0.5)", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
+        val sClose = edit("مدت برق رله‌ی بستن (ثانیه، مثل 1 یا 0.5)", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
         val pc = card()
         pc.addView(label("⏱ مدت حرکت درب", 17f, cText, bold = true))
-        pc.addView(label("هر فرمان به رله فقط همین چند ثانیه برق می‌دهد. میکروسوییچ‌های درب حرکت را در بالا و پایین قطع می‌کنند.", 13f, cMuted))
+        pc.addView(label("هر فرمان به رله فقط همین چند ثانیه برق می‌دهد (از ۰٫۱ تا ۲۵ ثانیه، یک رقم اعشار). میکروسوییچ‌های درب حرکت را در بالا و پایین قطع می‌کنند.", 13f, cMuted))
         pc.addView(sOpen)
         pc.addView(sClose)
         pc.addView(bigBtn("ارسال مدت‌ها", true) {
-            val a = sOpen.text.toString().trim().toIntOrNull()
-            val b = sClose.text.toString().trim().toIntOrNull()
-            if (a != null && b != null && a in 1..60 && b in 1..60) sendSms("SET DOORT $a $b") else toast("مدت را بین ۱ تا ۶۰ ثانیه بنویسید")
+            fun sec(s: String): Double? = latinDigits(s.trim()).replace('٫', '.').replace(',', '.').toDoubleOrNull()
+            val a = sec(sOpen.text.toString())
+            val b = sec(sClose.text.toString())
+            if (a != null && b != null && a in 0.1..25.0 && b in 0.1..25.0) {
+                sendSms("DT " + String.format(java.util.Locale.US, "%.1f", a) + " " + String.format(java.util.Locale.US, "%.1f", b))
+            } else toast("مدت را بین ۰٫۱ تا ۲۵ ثانیه بنویسید (مثل 1.5)")
         }, btnLp())
         col.addView(pc, cardLp())
 
@@ -400,7 +467,14 @@ class MainActivity : Activity() {
         lc.addView(lcl)
         lc.addView(bigBtn("ارسال آستانه‌ی بسته شدن", true) {
             val a = lcl.text.toString().trim().toIntOrNull()
-            if (a != null && a in 1..99) sendSms("SET LCLOSE $a") else toast("عدد را بین ۱ تا ۹۹ بنویسید")
+            if (a != null && a in 1..99) sendSms("LC $a") else toast("عدد را بین ۱ تا ۹۹ بنویسید")
+        }, btnLp())
+        val dw = edit("چند دقیقه نور پایدار بماند تا درب حرکت کند (۱ تا ۶۰، مثل 10)", InputType.TYPE_CLASS_NUMBER)
+        lc.addView(label("⏳ زمان تأیید نور برای درب", 15f, cText, bold = true))
+        lc.addView(dw)
+        lc.addView(bigBtn("ارسال زمان تأیید درب", true) {
+            val a = dw.text.toString().trim().toIntOrNull()
+            if (a != null && a in 1..60) sendSms("DC $a") else toast("عدد را بین ۱ تا ۶۰ بنویسید")
         }, btnLp())
         col.addView(lc, cardLp())
 
@@ -412,6 +486,7 @@ class MainActivity : Activity() {
     private fun autoPage(): View {
         val col = pageColumn()
         col.addView(pageHeader("🎛", "خودکارسازی", "قانون‌های کار هیتر، فن و لامپ"))
+        addStatusBanner(col)
 
         val heat = edit("دمای روشن شدن هیتر (°C)", InputType.TYPE_CLASS_NUMBER)
         val hc = card()
@@ -451,7 +526,7 @@ class MainActivity : Activity() {
         fc.addView(bigBtn("ارسال چرخه", true) {
             val a = ftp.text.toString().trim().toIntOrNull()
             val b = fto.text.toString().trim().toIntOrNull()
-            if (a != null && b != null && a in 5..1275 && b in 0..a) sendSms("SET FANT $a $b") else toast("دوره ۵ تا ۱۲۷۵ دقیقه و مدت روشن کمتر از دوره باشد")
+            if (a != null && b != null && a in 5..1275 && b in 0..a) sendSms("FT $a $b") else toast("دوره ۵ تا ۱۲۷۵ دقیقه و مدت روشن کمتر از دوره باشد")
         }, btnLp())
         col.addView(fc, cardLp())
 
@@ -465,7 +540,7 @@ class MainActivity : Activity() {
         lc.addView(bigBtn("ارسال", true) {
             val a = lon.text.toString().trim().toIntOrNull()
             val b = loff.text.toString().trim().toIntOrNull()
-            if (a != null && b != null && a in 0..23 && b in 0..23) sendSms("SET LAMP $a $b") else toast("ساعت‌ها را بین ۰ تا ۲۳ بنویسید")
+            if (a != null && b != null && a in 0..23 && b in 0..23) sendSms("LA $a $b") else toast("ساعت‌ها را بین ۰ تا ۲۳ بنویسید")
         }, btnLp())
         col.addView(lc, cardLp())
 
@@ -512,15 +587,34 @@ class MainActivity : Activity() {
             val b = br.text.toString().trim().toIntOrNull()
             if (a != null && b != null && a in 1..99 && b > a && b <= 100) sendSms("SET LLDR $a $b") else toast("عدد شب کمتر از عدد روز باشد")
         }, btnLp())
-        val sunR = edit("ساعت طلوع (مثل 06:30)", InputType.TYPE_CLASS_DATETIME)
-        val sunS = edit("ساعت غروب (مثل 17:45)", InputType.TYPE_CLASS_DATETIME)
+        val sunR = edit("ساعت طلوع، فقط عدد (مثل 0630)", InputType.TYPE_CLASS_NUMBER)
+        val sunS = edit("ساعت غروب، فقط عدد (مثل 1745)", InputType.TYPE_CLASS_NUMBER)
         ldc.addView(sunR)
         ldc.addView(sunS)
         ldc.addView(bigBtn("ارسال ساعت طلوع و غروب", false) {
-            val re = Regex("^\\d{1,2}:\\d{2}$")
-            val x = sunR.text.toString().trim()
-            val y = sunS.text.toString().trim()
-            if (re.matches(x) && re.matches(y)) sendSms("SET LSUN $x $y") else toast("ساعت‌ها را مثل 06:30 بنویسید")
+            // «0630» یا «630» یا «06:30» هر سه پذیرفته می‌شود
+            fun hm(s: String): String? {
+                val d = latinDigits(s).filter { it.isDigit() }
+                if (d.length !in 3..4) return null
+                val h = d.dropLast(2).toInt()
+                val mi = d.takeLast(2).toInt()
+                return if (h in 0..23 && mi in 0..59) String.format(java.util.Locale.US, "%02d:%02d", h, mi) else null
+            }
+            val x = hm(sunR.text.toString())
+            val y = hm(sunS.text.toString())
+            if (x != null && y != null) sendSms("SET LSUN $x $y") else toast("ساعت‌ها را مثل 0630 و 1745 بنویسید")
+        }, btnLp())
+        val lin = edit("حد نور داخل سالن (۱ تا ۹۹؛ ۰ = غیرفعال)", InputType.TYPE_CLASS_NUMBER)
+        ldc.addView(label("🏠 روشن شدن لامپ ۲۲۰ در روز وقتی داخل تاریک است (سنسور نور داخل روی A6)", 13f, cMuted))
+        ldc.addView(lin)
+        ldc.addView(bigBtn("ارسال حد نور داخل", false) {
+            val a = lin.text.toString().trim().toIntOrNull()
+            if (a != null && a in 0..99) sendSms("SET LIN $a") else toast("عدد را بین ۰ تا ۹۹ بنویسید")
+        }, btnLp())
+        ldc.addView(bigBtn("همین نور فعلی داخل را به‌عنوان حد ذخیره کن", false) { sendSms("SET LIN NOW") }, btnLp())
+        ldc.addView(bigBtn("پاک کردن طلوع/غروب یادگرفته‌شده (شروع دوباره)", false) {
+            android.app.AlertDialog.Builder(this).setMessage("طلوع و غروب یادگرفته‌شده پاک شود و دستگاه از اول یاد بگیرد؟")
+                .setPositiveButton("بله") { _, _ -> sendSms("SET LRESET") }.setNegativeButton("نه", null).show()
         }, btnLp())
         val dwf = edit("نور شروع صبح (طلوع از این عدد حساب می‌شود، مثل 20)", InputType.TYPE_CLASS_NUMBER)
         ldc.addView(dwf)
@@ -536,6 +630,17 @@ class MainActivity : Activity() {
         }, btnLp())
         ldc.addView(bigBtn("غیرفعال (فقط ساعت ثابت)", false) { sendSms("SET LLIGHT 0") }, btnLp())
         col.addView(ldc, cardLp())
+
+        val lcdt = edit("چند دقیقه نور صفحه‌ی دستگاه روشن بماند (۰ تا ۲۴۰؛ ۰ = همیشه)", InputType.TYPE_CLASS_NUMBER)
+        val lcc = card()
+        lcc.addView(label("🖥 نور نمایشگر دستگاه", 17f, cText, bold = true))
+        lcc.addView(label("بعد از این مدت نور پس‌زمینه‌ی LCD خاموش می‌شود. با دکمه‌ی منو یا رسیدن پیامک دوباره روشن می‌شود.", 13f, cMuted))
+        lcc.addView(lcdt)
+        lcc.addView(bigBtn("ارسال", true) {
+            val a = lcdt.text.toString().trim().toIntOrNull()
+            if (a != null && a in 0..240) sendSms("SET LCDT $a") else toast("عدد را بین ۰ تا ۲۴۰ بنویسید")
+        }, btnLp())
+        col.addView(lcc, cardLp())
 
         val cfg = card()
         cfg.addView(label("📋 تنظیمات فعلی دستگاه", 17f, cText, bold = true))
@@ -556,6 +661,7 @@ class MainActivity : Activity() {
     private fun settingsPage(): View {
         val col = pageColumn()
         col.addView(pageHeader("💬", "پیام‌ها و اتصال", "اپ با پیامک به دستگاه فرمان می‌دهد"))
+        addStatusBanner(col)
 
         val dev = edit("شماره‌ی سیم‌کارت دستگاه", InputType.TYPE_CLASS_PHONE)
         dev.setText(prefs.getString("device", ""))
@@ -577,7 +683,7 @@ class MainActivity : Activity() {
         clk.addView(label("ساعت دستگاه را با ساعت گوشی یکی می‌کند. تایمر درب و برنامه‌ی لامپ به این ساعت نیاز دارند.", 13f, cMuted))
         clk.addView(bigBtn("همگام‌سازی با ساعت گوشی", true) {
             val c = java.util.Calendar.getInstance()
-            sendSms("TIME %02d:%02d".format(c.get(java.util.Calendar.HOUR_OF_DAY), c.get(java.util.Calendar.MINUTE)))
+            sendSms(String.format(java.util.Locale.US, "TIME %02d:%02d", c.get(java.util.Calendar.HOUR_OF_DAY), c.get(java.util.Calendar.MINUTE)))
         }, btnLp())
         col.addView(clk, cardLp())
 
@@ -620,7 +726,25 @@ class MainActivity : Activity() {
         sendSms("$pw $cmd")
     }
 
-    private fun sendSms(text: String) {
+    // ساعت فعلی گوشی را به دستگاه می‌فرستد (TIME HH:MM)
+    private fun syncClockToDevice() {
+        val t = java.text.SimpleDateFormat("HH:mm", java.util.Locale.US).format(java.util.Date())
+        sendSms("TIME $t")
+    }
+
+    // رقم‌های فارسی و عربی به انگلیسی تبدیل می‌شوند تا دستگاه بفهمد
+    private fun latinDigits(s: String): String {
+        val sb = StringBuilder()
+        for (ch in s) sb.append(when (ch) {
+            in '۰'..'۹' -> '0' + (ch - '۰')
+            in '٠'..'٩' -> '0' + (ch - '٠')
+            else -> ch
+        })
+        return sb.toString()
+    }
+
+    private fun sendSms(rawText: String) {
+        val text = latinDigits(rawText)
         val dev = prefs.getString("device", "") ?: ""
         if (Util.last10(dev).length < 7) {
             toast("اول شماره‌ی دستگاه را در صفحه‌ی پیام‌ها ذخیره کنید")
@@ -629,7 +753,7 @@ class MainActivity : Activity() {
         try {
             val mgr: SmsManager = if (Build.VERSION.SDK_INT >= 31) getSystemService(SmsManager::class.java) else @Suppress("DEPRECATION") SmsManager.getDefault()
             mgr.sendTextMessage(dev, null, text, null, null)
-            Util.addPending(prefs, text)
+            if (text.trim().uppercase() != "STAT") Util.addPending(prefs, text)
             sendBroadcast(Intent(Util.ACTION_UPDATE).setPackage(packageName))
             val log = (prefs.getString("log", "") ?: "").split("\n").filter { it.isNotBlank() }.toMutableList()
             val second = text.split(" ").getOrNull(1)
